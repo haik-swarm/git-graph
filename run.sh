@@ -4,11 +4,10 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 if [[ -f "$ROOT_DIR/.env" ]]; then
     set -a
-    source "$ROOT_DIR/.env"
+    eval "$(tr -d '\r' < "$ROOT_DIR/.env")"
     set +a
 fi
 
-# Per-instance port overrides: OpenSwarm passes these when the user opens a SECOND instance of the app, so it boots on fresh ports instead of colliding with the primary's .env-pinned ones.
 if [[ -n "${OPENSWARM_FORCE_FRONTEND_PORT:-}" ]]; then
     export FRONTEND_PORT="$OPENSWARM_FORCE_FRONTEND_PORT"
 fi
@@ -16,11 +15,16 @@ if [[ -n "${OPENSWARM_FORCE_BACKEND_PORT:-}" ]]; then
     export BACKEND_PORT="$OPENSWARM_FORCE_BACKEND_PORT"
 fi
 
+if [[ -n "${BACKEND_PORT:-}" && "$BACKEND_PORT" != "NONE" && ! "$BACKEND_PORT" =~ ^[0-9]+$ ]]; then
+    echo "This app's backend has no port yet. Open the app in OpenSwarm once and it assigns one." >&2
+    exit 1
+fi
+
 # Recursively SIGTERM a pid + all of its descendants. We track FRONTEND_PID
 # and BACKEND_PID below, but each of those is a `bash` wrapper that has its
 # own grandchildren (vite, uvicorn, npm). A flat `kill $FRONTEND_PID` leaves
 # the grandchildren alive holding their ports until the OS reaps them
-# minutes later — visible to the user as port-already-in-use the next time
+# minutes later, visible to the user as port-already-in-use the next time
 # they hit the App Builder.
 kill_tree() {
     local pid=$1 sig=${2:-TERM}
@@ -33,7 +37,7 @@ kill_tree() {
 }
 
 # Previously this was `kill 0`, which SIGTERMs the entire process group.
-# That's fast but propagates UP into OpenSwarm — when this workspace's
+# That's fast but propagates UP into OpenSwarm: when this workspace's
 # cleanup fired on ViewEditor unmount or runtime/stop, it tore down the
 # OpenSwarm dev stack (Terminated: 15) and left port 8324 stuck. Now we
 # only kill our own tracked subtree, which keeps containment without
@@ -49,7 +53,7 @@ trap cleanup EXIT
 
 if [[ "${BACKEND_PORT}" == "NONE" || -z "${BACKEND_PORT}" || ! -f "$ROOT_DIR/backend/run.sh" ]]; then
     # Frontend-only is the safe default: BACKEND_PORT=NONE (frontend-only app),
-    # OR unset/empty (e.g. .env missing — never start a backend that isn't
+    # OR unset/empty (e.g. .env missing; never start a backend that isn't
     # configured), OR there is genuinely no backend/run.sh to run. Without the
     # last two guards an unset BACKEND_PORT fell through to the backend branch
     # and `bash backend/run.sh` died with "No such file or directory", tearing
@@ -70,7 +74,15 @@ if [[ "${BACKEND_PORT}" == "NONE" || -z "${BACKEND_PORT}" || ! -f "$ROOT_DIR/bac
     done
 else
     BACKEND_URL="http://localhost:${BACKEND_PORT:-8324}/api/health/check"
-    MAX_WAIT=60
+    # First boot runs a full venv create + pip install, which takes minutes on a loaded machine;
+    # a 60s wall clock killed exactly those boots mid-install (measured live: "Installing build
+    # dependencies" -> "failed to start within 60s" with 10 agents running). The sentinel is only
+    # written after a successful install, so its absence means the slow path is ahead of us.
+    if [ -f "$ROOT_DIR/backend/.venv/.openswarm_installed" ]; then
+        MAX_WAIT=60
+    else
+        MAX_WAIT=600
+    fi
 
     echo "Starting backend..."
     echo ""

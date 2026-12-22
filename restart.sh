@@ -1,33 +1,50 @@
 #!/usr/bin/env bash
-# Restart this app's runtime (backend + vite), managed by the OpenSwarm harness.
-#
-# The runtime is spawned and owned by OpenSwarm, so you can't just kill/rerun
-# run.sh from here. This script writes a sentinel the harness watches; the
-# harness consumes it and restarts the whole runtime. No API token needed.
-# Use after `bash backend_init.sh`, after editing `.env`, or whenever the
-# backend must reload code/schema (uvicorn runs WITHOUT --reload on purpose).
+# Restart this app's runtime (backend + vite), managed by OpenSwarm. Use after
+# editing `.env`, or whenever the backend must reload code or schema (uvicorn
+# runs without --reload on purpose). It returns once every open copy of the
+# app is back and answering, or says which copy failed to start and why.
 
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-mkdir -p "$HERE/.openswarm"
-SENTINEL="$HERE/.openswarm/restart-requested"
-touch "$SENTINEL"
-echo "Restart requested; waiting for the OpenSwarm harness to pick it up..."
+ASKS="$HERE/.openswarm/asks"
+ID="$$-$RANDOM$RANDOM"
+mkdir -p "$ASKS"
+: > "$ASKS/$ID.restart"
+touch "$HERE/.openswarm/asks-waiting"
+echo "Restart requested; waiting for OpenSwarm to pick it up..."
 
-for _ in $(seq 1 30); do
-    if [[ ! -f "$SENTINEL" ]]; then
-        echo "Restart under way. The runtime takes a few seconds to come back;"
-        echo "then check .openswarm/terminal.log for boot output:"
-        sleep 6
-        tail -n 20 "$HERE/.openswarm/terminal.log" 2>/dev/null || true
+answered() {
+    if [[ -f "$ASKS/$ID.ok" ]]; then
+        cat "$ASKS/$ID.ok"
+        rm -f "$ASKS/$ID.ok"
+        echo "Boot output lands in .openswarm/terminal.log."
         exit 0
     fi
-    sleep 1
-done
+    if [[ -f "$ASKS/$ID.no" ]]; then
+        cat "$ASKS/$ID.no" >&2
+        rm -f "$ASKS/$ID.no"
+        echo "Boot output lands in .openswarm/terminal.log." >&2
+        exit 1
+    fi
+}
 
-rm -f "$SENTINEL"
-echo "ERROR: the harness didn't pick up the restart within 30s." >&2
-echo "The runtime only runs while the app is open in OpenSwarm (preview card or" >&2
-echo "App Builder). If you're running this app standalone via 'bash run.sh'," >&2
-echo "just Ctrl-C that process and rerun it instead." >&2
+for _ in $(seq 1 120); do
+    answered
+    [[ -f "$ASKS/$ID.restart" ]] || break
+    sleep 0.25
+done
+if [[ -f "$ASKS/$ID.restart" ]]; then
+    rm -f "$ASKS/$ID.restart"
+    echo "ERROR: OpenSwarm didn't pick up the restart within 30s. The runtime" >&2
+    echo "only runs while the app is open in OpenSwarm. If you're running this app" >&2
+    echo "standalone via 'bash run.sh', just Ctrl-C that process and rerun it instead." >&2
+    exit 1
+fi
+echo "Restarting; waiting for the app to come back..."
+for _ in $(seq 1 1200); do
+    answered
+    sleep 0.5
+done
+echo "ERROR: OpenSwarm did not say within 10 minutes whether the app came back;" >&2
+echo "check .openswarm/terminal.log for its boot output." >&2
 exit 1
